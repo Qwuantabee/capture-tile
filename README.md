@@ -1,146 +1,141 @@
 # capture-tile
 
-**Design a sequencing panel that actually captures evenly — before you order the probes.**
+Hybrid-capture 120-mer probe panel designer, thermodynamic QC auditor, and Monte Carlo target-enrichment simulator.
 
-## What this does, in plain English
+## Overview
 
-To sequence a specific set of genes, you don't read the whole genome. You use **hybrid capture**: you synthesize short DNA "probes" (baits) that stick to the regions you care about, pull them out of a messy sample, and sequence only those. Get the probes wrong and you get a library where some regions are read 800 times and others 4 times — so you can't call variants in the regions that matter.
+`capture-tile` generates synthesis-ready hybrid-capture probe panels from target BED coordinates and a reference FASTA, then estimates expected depth uniformity before oligo synthesis. The pipeline combines four components:
 
-Designing that probe set by hand is fiddly, because four things fight each other:
-
-1. Every probe must melt at a similar temperature, or some capture far better than others.
-2. Extreme GC content captures poorly at both ends of the scale.
-3. Probes that hit other parts of the genome waste reads on the wrong target.
-4. Repeats and low-complexity regions are hard to synthesize *and* hard to map.
-
-This tool takes your target regions and a reference sequence and produces a **synthesis-ready panel** — probe FASTA, BED coordinates, and a QC table — plus a simulation of how evenly it will actually sequence.
-
-## Who this is for
-
-| If you are... | This saves you... |
-| :--- | :--- |
-| A lab ordering a custom capture panel | A failed panel and 4–8 weeks of re-design |
-| A genomics core facility | Manual driver-probe balancing in a spreadsheet |
-| A clinical assay developer | Uniformity surprises at validation |
-| A bioinformatics engineer | Re-deriving SantaLucia thermodynamics for the Nth time |
-
-## Why it matters in practice
-
-Panel uniformity is set by the *worst* probes, not the average. A panel with mean depth 500× and a `fold-80` of 2.5 still has 20% of targets below 40% of the mean — meaning your variant caller will miss things. The design goal is not "high mean depth," it is **low variance**, and that is a different optimization problem.
-
-![Panel Tm uniformity](figures/tm-distribution.png)
-
-Every probe in both panels sits inside the 72 ± 2.5 °C design band. That is the whole game: if the band is tight, capture efficiency is comparable across probes and the panel sequences evenly.
-
-## Design results, measured
-
-Two tiling densities on a synthetic 50-gene oncology panel (33,420 target bases, `seed=42`):
-
-![Tiling tradeoff](figures/tiling-tradeoff.png)
-
-| Metric | 2× tiling | 4× tiling |
-| :--- | ---: | ---: |
-| Probes selected | 301 | 305 |
-| Target coverage | **99.10%** | 99.55% |
-| Mean Tm | 71.95 °C | 71.94 °C |
-| Tm standard deviation | 0.89 °C | **0.87 °C** |
-| Mean GC | 50.31% | 50.30% |
-| Rejected (off-target / DUST) | 2 / 2 | 2 / 2 |
-
-**The finding:** doubling tiling density buys 4 probes and 0.45 percentage points of coverage. For most panels 2× is the right call — 4× is spending synthesis budget on redundancy you don't need. That is a design decision the tool lets you make on evidence rather than habit.
-
-## GC balance
-
-![GC balance](figures/gc-balance.png)
-
-Probes clustered near 50% GC capture most predictably. The quadratic penalty in the simulator deliberately punishes both extremes, which is why the selected set is symmetric rather than merely "not too high."
-
-## Then it simulates the capture
-
-Design is only half of it. The simulator models capture efficiency as a function of Tm deviation, GC extremes, and off-target competition — then runs Monte Carlo to show the depth distribution you would actually see.
-
-![Capture uniformity](figures/capture-uniformity.png)
-
-| Metric | Value (500× nominal, 400 sims) |
-| :--- | ---: |
-| Fold-80 penalty | **1.321** (1.0 = perfect) |
-| Bases at ≥ 30× | **99.10%** |
-| Mean on-target fraction | ~91.9% |
-
-A fold-80 of 1.32 means 80% of targets are within 32% of the mean depth — comfortably in the range where standard variant callers behave. Anything above ~1.5 starts costing sensitivity.
-
-## Thermodynamics are real, not approximated
-
-Melting temperature is computed from the **SantaLucia (1998) unified nearest-neighbour parameters** with salt correction for Na⁺ and Mg²⁺, not a GC-count rule of thumb. The implementation is unit-tested against known oligos to ±1 °C.
-
-| Component | Approach |
-| :--- | :--- |
-| Tm calculation | SantaLucia 1998 NN + salt correction |
-| Off-target detection | 2-bit canonical 15-mer index, O(1) lookup |
-| Low complexity | DUST-style score, window 64 |
-| Probe selection | Greedy set cover + DP refinement |
-| Coverage sim | Monte Carlo, logistic capture model |
+1. **Nearest-neighbor thermodynamics (`thermo.py`)**: Duplex melting temperature ($T_m$) and free energy ($\Delta G$) computed from SantaLucia (1998) unified nearest-neighbor parameters, von Ahsen et al. (2001) $\text{Na}^+/\text{Mg}^{2+}$ monovalent-equivalent salt conversion, and the Blake & Delcourt (1996) linear formamide correction ($-0.65\ ^\circ\text{C}$ per percent v/v). Secondary structure screening evaluates contiguous Watson-Crick stem-loop hairpins (SantaLucia & Hicks 2004 loop initiation) and self-dimers.
+2. **Off-target and complexity filtering (`kmer_index.py`)**: Background reference sequence (outside masked target intervals) is indexed as a 2-bit canonical 15-mer bitset (`128 MiB` fixed array, $O(1)$ membership lookup per k-mer). Low-complexity windows are scored with the Morgulis et al. (2006) DUST statistic over a 64 bp sliding window (default threshold `20.0`).
+3. **Two-stage probe selection (`designer.py`)**: Candidate 120-mers generated at `1x` (120 bp), `2x` (60 bp), or `4x` (30 bp) stride are filtered for DUST and off-target hits, then selected by greedy weighted set cover followed by exact per-interval dynamic programming (zero-gap minimum-cost tiling) and redundancy pruning so every retained probe covers at least one unique target base.
+4. **Monte Carlo capture simulation (`simulator.py`)**: Per-probe capture efficiency combines logistic $|T_m - \text{median}(T_m)|$ decay, quadratic GC attenuation ($f_{\text{GC}} = \max(0.05, 1 - 6(g - 0.5)^2)$), and off-target 15-mer competition. Hybridization dispersion is sampled with a Gamma(25, 1/25) multiplier, multinomial fragment allocation, binomial on-target retention, and Poisson bin-level depth across 20 bp target bins.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    BED[Target BED] --> D[designer.py<br/>greedy + DP tiling]
-    FA[Reference FASTA] --> D
-    FA --> K[kmer_index.py<br/>2-bit 15-mer index]
-    D --> P[Panel: FASTA + BED + QC]
-    K --> S[simulator.py<br/>Monte Carlo capture]
+    BED["Target BED"] --> D["designer.py (greedy cover + DP tiling)"]
+    FA["Reference FASTA"] --> D
+    FA --> K["kmer_index.py (2-bit 15-mer bitset)"]
+    T["thermo.py (SantaLucia 1998 NN)"] --> D
+    T --> S["simulator.py (Monte Carlo capture)"]
+    D --> P["Panel FASTA / BED / QC TSV"]
+    K --> S
     P --> S
-    T[thermo.py<br/>SantaLucia Tm] --> D
-    T --> S
-    S --> R[Coverage / fold-80 / %≥30×]
+    S --> R["Depth, fold-80, bases >= 30x"]
 ```
 
+## Benchmark Dataset
+
+All reported figures and metrics use the deterministic synthetic benchmark generated by `scripts/generate_benchmark_data.py` (`seed=42`): 5 contigs totaling 300 kb (background GC 43%) containing 50 oncology gene targets across 100 exons (`33,420 bp` total target sequence, exon GC drawn in 30 bp blocks around 48%–52%). Two 30 bp paralog decoys and two 36 bp `CAG` trinucleotide repeats are planted at exon boundaries so off-target and DUST filters are exercised directly. Because exon GC variance is synthetic and narrower than a real human clinical exome (e.g., high-GC first exons), benchmark uniformity numbers reflect algorithm behavior under controlled conditions rather than a clinical validation study.
+
+## Design Evaluation
+
+### Melting temperature uniformity
+
+Default design parameters target $T_m = 72.0 \pm 2.5\ ^\circ\text{C}$ under `50 mM Na+`, `1.5 mM Mg2+`, `250 nM` probe concentration, and `21.5%` formamide. Two-pass DP refinement re-centers the objective around the first-pass panel mean (clamped to $\pm 0.5\ ^\circ\text{C}$ of target) whenever doing so reduces $T_m$ dispersion.
+
+![Probe melting temperature uniformity across tiling densities](figures/tm-distribution.png)
+
+Every selected probe in both passing arms (`301/301` at `2x`, `305/305` at `4x`) sits inside the `69.5–74.5 °C` band, with observed ranges of `69.51–74.41 °C` and standard deviations of `0.89 °C` (`2x`) and `0.87 °C` (`4x`).
+
+### Tiling density trade-off (`1x`, `2x`, `4x`)
+
+Candidate stride determines how densely the designer can shift around repeat or paralog traps before DP tiling and redundancy pruning compress the panel back to an essential cover.
+
+![Tiling density trade-off across 1x, 2x, and 4x candidate strides](figures/tiling-tradeoff.png)
+
+| Tiling (stride) | Candidates evaluated | Rejected (OT / DUST) | Probes selected | Target coverage (exact bp) | Mean $T_m \pm$ SD (°C) | Mean GC (%) | Fold-80 [95% run int.] | Bases $\ge 30\times$ (500×) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1x` (120 bp)\* | 303 | 2 / 2 | 298 | 98.56% (`32,940 / 33,420`) | 71.95 ± 0.94 | 50.31 | 1.312 [1.279, 1.348] | 98.56% |
+| `2x` (60 bp) | 457 | 2 / 2 | 301 | 99.10% (`33,120 / 33,420`) | 71.95 ± 0.89 | 50.31 | 1.321 [1.292, 1.352] | 99.10% |
+| `4x` (30 bp) | 814 | 2 / 2 | 305 | 99.55% (`33,270 / 33,420`) | 71.94 ± 0.87 | 50.30 | 1.330 [1.298, 1.362] | 99.70%\*\* |
+
+*\*`1x` fails the default `min_coverage=0.99` gate (`98.56%` strictly in-band, `98.92%` even with one out-of-band fallback candidate) because 120 bp stride cannot shift past the four boundary traps; metrics above were collected with `min_coverage=0.50` for comparison.*  
+*\*\*`simulator.py` evaluates depth on 20 bp target bins. Under `4x` (30 bp stride), 5 boundary bins have 10 bp of probe overlap (expected depth ~218×, above 30×), yielding `99.70%` of bins at $\ge 30\times$ versus `99.55%` exact base coverage.*
+
+Halving stride from `2x` to `4x` expands the candidate search space by `1.78x` (`457` to `814` candidates), adds `4` probes (`+1.3%`) and `+0.45 pp` exact base coverage, reduces $T_m$ SD by `0.02 °C`, and produces overlapping simulated fold-80 intervals (`1.321 [1.292, 1.352]` vs. `1.330 [1.298, 1.362]`). On this panel, `2x` satisfies the 99% coverage constraint without measurable loss in capture uniformity relative to `4x`.
+
+### GC balance and capture efficiency
+
+The designer objective penalizes squared deviation from 50% GC alongside $T_m$ deviation, mirroring the simulator's quadratic GC response $f_{\text{GC}}(g) = \max(0.05, 1 - 6(g - 0.5)^2)$.
+
+![Probe GC balance and quadratic capture-efficiency penalty](figures/gc-balance.png)
+
+Across the 301 selected 120-mers in the `2x` panel, GC content spans `45.83%–55.00%` (integer GC counts `55–66` of `120` bases; mean `50.31%`, SD `1.68%`, IQR `49.2%–51.7%`). Every probe sits well inside the 40%–60% optimal zone and retains $\ge 98.5\%$ relative GC capture efficiency.
+
+### Simulated depth distribution and Monte Carlo stability
+
+Running the `2x` panel at `500x` nominal depth across `400` Monte Carlo replicates (`seed=42`) yields `460.0x` mean target depth (`95%` run interval `[458.8x, 461.3x]`), `91.89%` mean on-target fraction, `fold-80 = 1.321` (`[1.292, 1.352]`), and `99.10%` of target bases at $\ge 30\times$.
+
+![Simulated hybrid-capture depth distribution and uniformity](figures/capture-uniformity.png)
+
+Three features govern the depth distribution across the `1,671` target bins (20 bp each):
+
+- `90.1%` of bins are covered by a single probe and form the primary mode around `430x` (20th percentile $p_{20} \approx 348\times$, giving $\text{fold-80} = \text{mean}/p_{20} = 1.321$).
+- `9.0%` of bins lie in probe-overlap regions (`incidence = 2`), forming the secondary shoulder near `870x`.
+- `0.90%` of bins (`15` bins, `300 bp`) correspond to the four rejected paralog/DUST boundary traps and sit deterministically at `0x`.
+
+**Monte Carlo convergence (`scripts/mc_convergence.py`):** Sweeping `n_sims` from `200` to `20,000` on the `2x` panel shifts the mean `fold-80` estimate by `0.002` (`1.322` at `n=200`, `1.321` at `n=500..5,000`, `1.320` at `n=20,000`). The reported 95% interval (`[1.288, 1.356]` at `n=20,000`) is the 2.5th–97.5th percentile across simulated capture runs (reflecting per-run Gamma hybridization and Poisson sampling variance) rather than a standard error of the mean, so its width stabilizes near `0.068` rather than shrinking with `n_sims`. Because covered bins average `~435x` at `500x` nominal depth, `pct_bases_ge_30x` has zero run-to-run variance (`99.10%`, `[99.10%, 99.10%]`) across the full convergence sweep.
+
+## Implementation Summary
+
+| Module | Method | Key parameters / invariants |
+| :--- | :--- | :--- |
+| `thermo.py` | SantaLucia (1998) NN + von Ahsen et al. (2001) salt + Blake & Delcourt (1996) formamide | Unit-tested within $\pm 1.0\ ^\circ\text{C}$ of published oligo $T_m$; hairpin & self-dimer anti-diagonal scan |
+| `kmer_index.py` | Canonical 2-bit 15-mer NumPy bitset + Morgulis et al. (2006) DUST | $O(1)$ lookup per k-mer; 64 bp sliding DUST window, default cap `20.0` |
+| `designer.py` | Greedy weighted set cover + exact DP interval tiling + redundancy pruning | Default 120-mers, `target_tm=72.0 ± 2.5 °C`, `min_coverage=0.99`, `unique_bases > 0` per probe |
+| `simulator.py` | Vectorized Monte Carlo capture model | Logistic $\Delta T_m$, quadratic GC, off-target competition, Gamma(25, 1/25) dispersion, 20 bp bins |
+| `cli.py` | Typer CLI (`design`, `simulate`, `audit`) | `audit` exits with code `1` if any probe violates length, $T_m$, GC, DUST, hairpin, or off-target bounds |
+
 ## Quickstart
+
+Requires Python 3.11+.
 
 ```bash
 pip install -e ".[dev]"
 
-# Design a 2× panel from a BED file and reference
-capture-tile design --bed data/oncology_50genes.bed \
-                    --fasta data/oncology_ref.fa --tiling 2x --out out/
+# Design a 2x-tiled panel (outputs out/panel.fa, out/panel.bed, out/panel_qc.tsv)
+capture-tile design \
+    --bed data/oncology_50genes.bed \
+    --fasta data/oncology_ref.fa \
+    --tiling 2x \
+    --out out/2x
 
-# Simulate 200 capture runs at 500×
-capture-tile simulate --panel out/panel.fa --fasta data/oncology_ref.fa \
-                      --bed data/oncology_50genes.bed --depth 500 --sims 200 --out out/sim.tsv
+# Simulate 400 hybrid-capture runs at 500x nominal depth
+capture-tile simulate \
+    --panel out/2x/panel.fa \
+    --fasta data/oncology_ref.fa \
+    --bed data/oncology_50genes.bed \
+    --depth 500 \
+    --sims 400 \
+    --seed 42 \
+    --out out/2x/sim.tsv
 
-# Audit a panel and fail if any probe is out of spec
-capture-tile audit --panel out/panel.fa
+# Audit every probe against QC thresholds (exits non-zero on any failure)
+capture-tile audit --panel out/2x/panel.fa --fasta data/oncology_ref.fa
 ```
 
-## Reproducing every number here
+## Reproducibility
 
 ```bash
-python scripts/generate_benchmark_data.py --out data   # 5 contigs, 300 kb, 50 genes, seed=42
-python scripts/make_figures.py                         # regenerates figures/
+# 1. Regenerate the 50-gene synthetic reference and target BED (seed=42)
+python scripts/generate_benchmark_data.py --out data
+
+# 2. Regenerate panels (1x/2x/4x) and all four figures in figures/
+python scripts/make_figures.py
+
+# 3. Run the unit and integration test suite with coverage (19 tests, 93% coverage)
 python -m pytest -q --cov=src --cov-report=term-missing
 ```
 
-| Claim | Source |
-| :--- | :--- |
-| 301 probes, 99.10% coverage | `capture-tile design` stdout |
-| Tm SD 0.89 °C | `out/panel_qc.tsv` |
-| Fold-80 1.321, 99.1% ≥30× | `capture-tile simulate` stdout |
-| 93% coverage, 19 tests | `pytest --cov=src` |
+## Limitations
 
-## Conclusions
-
-**What this demonstrates.** Exact nearest-neighbour thermodynamics rather than a GC proxy, an off-target index that is genuinely O(1) per lookup, a set-cover-plus-DP selection that satisfies a coverage guarantee *and* a Tm variance target simultaneously, and a simulator that produces the two numbers a wet-lab reviewer actually asks for (`fold-80` and `%≥30×`).
-
-**What it is honest about.** The capture model is a physically-motivated approximation, not a calibrated instrument — real capture efficiency depends on hybridization time, blocking oligos, and library prep details this does not model. Use it to rank candidate panels and catch obvious problems, not to predict absolute depth for a specific protocol.
-
-**What would come next.** Support for tiled/driver-probe architectures, a bead-loss term, and calibration against a real sequencing run's depth distribution if you have one.
-
-## Limits
-
-- Salt correction assumes monovalent-equivalent Na⁺ plus Mg²⁺; other buffers need the constants adjusted.
-- The Monte Carlo model treats probe capture as independent — in reality neighbouring probes compete, which slightly compresses the tails.
-- DUST thresholds are the standard defaults; some synthesis vendors apply stricter complexity rules.
+- **Synthetic benchmark composition**: Exon GC in `data/oncology_ref.fa` is tightly clustered near 50% (`48%–52%`). Real genomic targets include CpG-island first exons (>70% GC) and AT-rich regions where `target_tm_c` and `tm_tolerance_c` require wider bands or variable-length baits.
+- **Uncalibrated capture model**: `simulator.py` uses physically motivated parametric curves (`f_tm`, `f_gc`, `f_ot`) and independent probe pull-down. It does not model probe-probe competition, Cot-1/blocking oligo efficiency, hybridization kinetics, or PCR amplification bias; results are intended for relative panel comparison rather than absolute wet-lab depth prediction.
+- **Bin discretization**: Simulation depth and `fold-80` are computed over 20 bp target bins, which slightly overstates $\ge 30\times$ base coverage when a probe partially overlaps a boundary bin (as seen in `4x` tiling).
+- **Buffer assumptions**: Salt correction uses monovalent-equivalent $\text{Na}^+/\text{Mg}^{2+}$ and a linear formamide slope; non-standard hybridization buffers (e.g., betaine or TMAC) are not modeled.
 
 ## License
 
